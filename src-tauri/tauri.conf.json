@@ -41,8 +41,7 @@
     "active": true,
     "targets": [
       "nsis",
-      "app",
-      "dmg"
+      "app"
     ],
     "externalBin": [
       "../sidecar/ffmpeg/dist/ffmpeg",

@@ -139,104 +139,29 @@ fn should_delete_invalid_license(error_msg: &str) -> bool {
 }
 
 /// Check the current license status
-/// This checks license first (if stored), then falls back to trial
-/// Forces fresh check on app start, then uses cache during session
+/// Always returns licensed - app is now free to use
 #[tauri::command]
-pub async fn check_license_status(app: AppHandle) -> Result<LicenseStatus, String> {
-    log::info!("Checking license status");
-
-    // Directly call the implementation - Tauri handles concurrent command execution
-    check_license_status_impl(app).await
+pub async fn check_license_status(_app: AppHandle) -> Result<LicenseStatus, String> {
+    log::info!("License check skipped - app is free");
+    
+    // Always return licensed status
+    Ok(LicenseStatus {
+        status: LicenseState::Licensed,
+        trial_days_left: None,
+        license_type: Some("Free".to_string()),
+        license_key: None,
+        expires_at: None,
+    })
 }
 
-/// Internal implementation of license status check
-async fn check_license_status_impl(app: AppHandle) -> Result<LicenseStatus, String> {
-    // let cache = app.cache();
+/// Internal implementation - deprecated, kept for compatibility
+async fn check_license_status_impl(_app: AppHandle) -> Result<LicenseStatus, String> {
+    check_license_status(_app).await
+}
 
-    // Try to get cached status (cache is cleared on app start)
-    match scache::get(&app, LICENSE_CACHE_KEY) {
-        Ok(Some(cached_json)) => {
-            log::info!("📦 Cache hit: Found cached license status");
-            log::debug!("Raw cached data: {:?}", cached_json);
-
-            // Try to deserialize as new format first (with metadata)
-            match serde_json::from_value::<CachedLicenseStatus>(cached_json.clone()) {
-                Ok(cached_with_metadata) => {
-                    let mut status = cached_with_metadata.status;
-                    let cached_at = cached_with_metadata.cached_at;
-                    let elapsed = Utc::now().signed_duration_since(cached_at);
-
-                    log::info!(
-                        "Cache hit: New format with metadata - cached {} ago",
-                        format_duration(&elapsed)
-                    );
-
-                    // For trials, adjust days left based on elapsed time
-                    if matches!(status.status, LicenseState::Trial) {
-                        if let Some(original_days) = status.trial_days_left {
-                            // Use ceiling for consistent day calculation (matches offline validation)
-                            let hours_elapsed = elapsed.num_hours();
-                            let elapsed_days = hours_to_days(hours_elapsed);
-                            let current_days = (original_days - elapsed_days).max(0);
-
-                            log::info!("Trial days adjustment: {} days cached - {} days elapsed = {} days left",
-                                original_days, elapsed_days, current_days);
-
-                            if current_days <= 0 {
-                                log::warn!("Cached trial has expired - performing fresh check");
-                                // Fall through to fresh check
-                            } else {
-                                status.trial_days_left = Some(current_days);
-                                return Ok(status);
-                            }
-                        }
-                    } else {
-                        // Not a trial, return cached status
-                        return Ok(status);
-                    }
-                }
-                Err(_) => {
-                    // Try old format (backward compatibility)
-                    match serde_json::from_value::<LicenseStatus>(cached_json) {
-                        Ok(cached_status) => {
-                            log::info!(
-                                "Cache hit: Old format (no metadata) - Type: {:?}, Days left: {:?}",
-                                cached_status.status,
-                                cached_status.trial_days_left
-                            );
-
-                            // For old format, we can't adjust trial days, so be conservative
-                            if matches!(cached_status.status, LicenseState::Trial) {
-                                if let Some(days) = cached_status.trial_days_left {
-                                    if days <= 1 {
-                                        log::warn!("Old format cache with low trial days - performing fresh check");
-                                        // Fall through to fresh check
-                                    } else {
-                                        return Ok(cached_status);
-                                    }
-                                } else {
-                                    return Ok(cached_status);
-                                }
-                            } else {
-                                // Not a trial, return cached status
-                                return Ok(cached_status);
-                            }
-                        }
-                        Err(e) => {
-                            log::warn!("Cache hit but failed to deserialize: {}", e);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(None) => {
-            log::info!("Cache miss: No cached license status found (fresh check after app start)");
-        }
-        Err(e) => {
-            log::warn!("Cache error: Failed to check cache: {}", e);
-        }
-    }
-
+// OLD IMPLEMENTATION - commented out since app is now free
+/*
+async fn check_license_status_impl_old(app: AppHandle) -> Result<LicenseStatus, String> {
     // Get device hash
     let device_hash = device::get_device_hash()?;
 
@@ -606,203 +531,66 @@ async fn check_license_status_impl(app: AppHandle) -> Result<LicenseStatus, Stri
         }
     }
 }
+*/
 
 /// Restore a license from keychain and validate it
 #[tauri::command]
-pub async fn restore_license(app: AppHandle) -> Result<LicenseStatus, String> {
-    log::info!("Attempting to restore license");
-
-    // Check if we have a stored license
-    let license_key =
-        keychain::get_license(&app)?.ok_or_else(|| "No license found in keychain".to_string())?;
-
-    let device_hash = device::get_device_hash()?;
-    let api_client = LicenseApiClient::new()?;
-    let app_version = app.package_info().version.to_string();
-
-    // Try to validate the license
-    match api_client
-        .validate_license(&license_key, &device_hash, Some(&app_version))
-        .await
-    {
-        Ok(response) => {
-            if response.data.valid {
-                log::info!("License restored successfully");
-
-                // Clear cache when license is restored
-                let _ = invalidate_license_cache(app.clone()).await;
-
-                // Set last validation timestamp for grace period tracking
-                let validation_time = Utc::now();
-                if let Err(e) = scache::set(
-                    &app,
-                    LAST_VALIDATION_KEY,
-                    serde_json::to_value(validation_time).unwrap_or_default(),
-                    None, // No TTL for validation timestamp
-                ) {
-                    log::warn!(
-                        "Failed to set last validation timestamp during restore: {}",
-                        e
-                    );
-                }
-
-                // Reset recording state when license is restored
-                let app_state = app.state::<AppState>();
-                if let Err(e) = app_state.recording_state.reset() {
-                    log::warn!(
-                        "Failed to reset recording state during license restore: {}",
-                        e
-                    );
-                } else {
-                    log::info!("Reset recording state to Idle during license restore");
-                }
-
-                Ok(LicenseStatus {
-                    status: LicenseState::Licensed,
-                    trial_days_left: None,
-                    license_type: Some("pro".to_string()),
-                    license_key: Some(license_key),
-                    expires_at: None,
-                })
-            } else {
-                // License is not valid for this device, try to activate it
-                log::info!("License not valid for this device, attempting activation");
-                activate_license_internal(license_key, app).await
-            }
-        }
-        Err(e) => {
-            log::error!("Failed to validate license: {}", e);
-            Err(format!("Failed to restore license: {}", e))
-        }
-    }
+pub async fn restore_license(_app: AppHandle) -> Result<LicenseStatus, String> {
+    log::info!("License restore skipped - app is free");
+    
+    // Always return licensed status
+    Ok(LicenseStatus {
+        status: LicenseState::Licensed,
+        trial_days_left: None,
+        license_type: Some("Free".to_string()),
+        license_key: None,
+        expires_at: None,
+    })
 }
 
 /// Activate a new license key
 #[tauri::command]
 pub async fn activate_license(
-    license_key: String,
-    app: AppHandle,
+    _license_key: String,
+    _app: AppHandle,
 ) -> Result<LicenseStatus, String> {
-    log::info!("Activating license");
-
-    // Validate license key format (basic validation)
-    let trimmed_key = license_key.trim();
-    if trimmed_key.is_empty() {
-        return Err("License key cannot be empty".to_string());
-    }
-
-    // Basic format validation: alphanumeric with hyphens, reasonable length
-    if trimmed_key.len() < 10 || trimmed_key.len() > 100 {
-        return Err(ERR_INVALID_LICENSE.to_string());
-    }
-
-    // Check for VoiceTypr license format: must start with VT and contain hyphens
-    if !trimmed_key.starts_with("VT") || !trimmed_key.contains('-') {
-        return Err(ERR_INVALID_LICENSE.to_string());
-    }
-
-    // Check for valid characters (alphanumeric, hyphens, underscores)
-    if !trimmed_key
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err("License key contains invalid characters".to_string());
-    }
-
-    // Reset recording state to Idle when activating license
-    // This ensures we're not stuck in Error state from previous license issues
-    let app_state = app.state::<AppState>();
-    if let Err(e) = app_state.recording_state.reset() {
-        log::warn!(
-            "Failed to reset recording state during license activation: {}",
-            e
-        );
-    } else {
-        log::info!("Reset recording state to Idle during license activation");
-    }
-
-    activate_license_internal(trimmed_key.to_string(), app).await
+    log::info!("License activation skipped - app is free");
+    
+    // Always return licensed status
+    Ok(LicenseStatus {
+        status: LicenseState::Licensed,
+        trial_days_left: None,
+        license_type: Some("Free".to_string()),
+        license_key: None,
+        expires_at: None,
+    })
 }
 
-/// Internal function to handle license activation
+/// Internal function to handle license activation - deprecated
 async fn activate_license_internal(
-    license_key: String,
-    app: AppHandle,
+    _license_key: String,
+    _app: AppHandle,
 ) -> Result<LicenseStatus, String> {
-    let device_hash = device::get_device_hash()?;
-    let api_client = LicenseApiClient::new()?;
-    let app_version = app.package_info().version.to_string();
-
-    match api_client
-        .activate_license(&license_key, &device_hash, Some(&app_version))
-        .await
-    {
-        Ok(response) => {
-            if response.success {
-                // Save the license to keychain
-                keychain::save_license(&app, &license_key)?;
-
-                // Immediately read it back to trigger macOS keychain permission prompt
-                // This ensures the user grants permission during activation, not during first recording
-                match keychain::get_license(&app)? {
-                    Some(_) => log::info!("License saved and verified in keychain"),
-                    None => {
-                        log::error!("License was saved but could not be read back");
-                        return Err("Failed to verify license storage".to_string());
-                    }
-                }
-
-                log::info!("License activated successfully");
-
-                // Clear cache when license is activated
-                let _ = invalidate_license_cache(app.clone()).await;
-
-                // Set last validation timestamp for grace period tracking
-                let validation_time = Utc::now();
-                if let Err(e) = scache::set(
-                    &app,
-                    LAST_VALIDATION_KEY,
-                    serde_json::to_value(validation_time).unwrap_or_default(),
-                    None, // No TTL for validation timestamp
-                ) {
-                    log::warn!("Failed to set last validation timestamp: {}", e);
-                }
-
-                // Reset recording state when license is successfully activated
-                let app_state = app.state::<AppState>();
-                if let Err(e) = app_state.recording_state.reset() {
-                    log::warn!(
-                        "Failed to reset recording state after successful activation: {}",
-                        e
-                    );
-                } else {
-                    log::info!("Reset recording state to Idle after successful activation");
-                }
-
-                Ok(LicenseStatus {
-                    status: LicenseState::Licensed,
-                    trial_days_left: None,
-                    license_type: Some("pro".to_string()),
-                    license_key: Some(license_key),
-                    expires_at: None,
-                })
-            } else {
-                // Return the actual error message from the API
-                let error_msg = response
-                    .message
-                    .unwrap_or_else(|| "Failed to activate license".to_string());
-                Err(error_msg)
-            }
-        }
-        Err(e) => {
-            log::error!("Failed to activate license: {}", e);
-            Err(format!("Failed to activate license: {}", e))
-        }
-    }
+    activate_license(_license_key, _app).await
 }
 
 /// Deactivate the current license
 #[tauri::command]
+pub async fn deactivate_license(_app: AppHandle) -> Result<(), String> {
+    log::info!("License deactivation skipped - app is free");
+    // No-op - app is free
+    Ok(())
+}
+
+/// Open the purchase page - no-op since app is free
+#[tauri::command]
+pub async fn open_purchase_page() -> Result<(), String> {
+    log::info!("Purchase page skipped - app is free");
+    Ok(())
+}
+
+// OLD DEACTIVATE CODE - commented out since app is now free
+/*
 pub async fn deactivate_license(app: AppHandle) -> Result<(), String> {
     log::info!("Deactivating license");
 
@@ -921,9 +709,17 @@ pub async fn open_purchase_page() -> Result<(), String> {
 
     Ok(())
 }
+*/
 
-pub async fn check_license_status_internal(app: &AppHandle) -> Result<LicenseStatus, String> {
-    check_license_status(app.clone()).await
+pub async fn check_license_status_internal(_app: &AppHandle) -> Result<LicenseStatus, String> {
+    // Always return licensed - app is free
+    Ok(LicenseStatus {
+        status: LicenseState::Licensed,
+        trial_days_left: None,
+        license_type: Some("Free".to_string()),
+        license_key: None,
+        expires_at: None,
+    })
 }
 
 /// Invalidate cached license status when license state changes

@@ -1,8 +1,5 @@
-import { createContext, useContext, useEffect, useRef, useState, ReactNode } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { createContext, useContext, useState, ReactNode } from 'react';
 import { LicenseStatus } from '@/types';
-import { toast } from 'sonner';
-import { getErrorMessage } from '@/utils/error';
 
 interface LicenseContextValue {
   status: LicenseStatus | null;
@@ -14,142 +11,46 @@ interface LicenseContextValue {
   openPurchasePage: () => Promise<void>;
 }
 
+// Hardcoded free license status
+const FREE_LICENSE_STATUS: LicenseStatus = {
+  status: 'licensed',
+  trial_days_left: undefined,
+  license_type: 'Free',
+  license_key: undefined,
+  expires_at: undefined,
+};
+
 const LicenseContext = createContext<LicenseContextValue | undefined>(undefined);
 
 export function LicenseProvider({ children }: { children: ReactNode }) {
-  const [status, setStatus] = useState<LicenseStatus | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const latestCheckStatusId = useRef(0);
-
-  const withTimeout = async <T,>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutHandle = setTimeout(
-        () => reject(new Error('License status check timed out')),
-        timeoutMs
-      );
-    });
-
-    try {
-      return await Promise.race([promise, timeoutPromise]);
-    } finally {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-    }
-  };
-
-  const getFriendlyLicenseError = (action: 'activate' | 'restore', rawMessage?: string) => {
-    const lower = rawMessage?.toLowerCase() ?? '';
-    const actionLabel = action === 'activate' ? 'activate license' : 'restore license';
-
-    if (lower.includes('network error') || lower.includes('error sending request')) {
-      return `Failed to ${actionLabel}. Please check your connection and try again.`;
-    }
-
-    if (lower.includes('already activated on another device')) {
-      return 'This license is already activated on another device';
-    }
-
-    if (lower.includes('maximum number of devices')) {
-      return 'This license has reached its device activation limit';
-    }
-
-    if (lower.includes('invalid license key')) {
-      return 'Invalid license key';
-    }
-
-    if (action === 'restore' && lower.includes('no license found')) {
-      return 'No license found. Please enter your license key manually.';
-    }
-
-    return rawMessage || `Failed to ${actionLabel}`;
-  };
+  // Initialize with the free license status directly
+  const [status] = useState<LicenseStatus | null>(FREE_LICENSE_STATUS);
+  const [isLoading] = useState(false);
 
   const checkStatus = async () => {
-    const checkId = ++latestCheckStatusId.current;
-    try {
-      setIsLoading(true);
-      console.log(`[${new Date().toISOString()}] Frontend: Checking license status...`);
-
-      const invokePromise = invoke<LicenseStatus>('check_license_status');
-      invokePromise.catch(() => {
-        // Prevent unhandled rejections if we time out and ignore the result.
-      });
-
-      const licenseStatus = await withTimeout(invokePromise, 10_000);
-
-      if (checkId !== latestCheckStatusId.current) return;
-      console.log(`[${new Date().toISOString()}] Frontend: License status received:`, licenseStatus);
-      setStatus(licenseStatus);
-    } catch (error) {
-      if (checkId !== latestCheckStatusId.current) return;
-
-      if (error instanceof Error && error.message === 'License status check timed out') {
-        toast.error('License status check timed out. Please try again.');
-        return;
-      }
-
-      const message = getErrorMessage(error, 'Failed to check license status');
-      console.error('Failed to check license status:', error);
-      toast.error(message);
-    } finally {
-      if (checkId === latestCheckStatusId.current) {
-        setIsLoading(false);
-      }
-    }
+    // App is free - no need to check license status
+    return;
   };
 
   const restoreLicense = async () => {
-    try {
-      const licenseStatus = await invoke<LicenseStatus>('restore_license');
-      setStatus(licenseStatus);
-      toast.success('License restored successfully');
-    } catch (error: unknown) {
-      const message = getErrorMessage(error);
-      console.error('Failed to restore license:', error);
-      toast.error(getFriendlyLicenseError('restore', message));
-    }
+    // No-op - app is free
+    return;
   };
 
-  const activateLicense = async (key: string) => {
-    try {
-      const licenseStatus = await invoke<LicenseStatus>('activate_license', { licenseKey: key });
-      setStatus(licenseStatus);
-      toast.success('License activated successfully');
-    } catch (error: unknown) {
-      const message = getErrorMessage(error);
-      console.error('Failed to activate license:', error);
-      toast.error(getFriendlyLicenseError('activate', message));
-    }
+  const activateLicense = async (_key: string) => {
+    // No-op - app is free
+    return;
   };
 
   const deactivateLicense = async () => {
-    try {
-      await invoke('deactivate_license');
-      // Re-check status after deactivation
-      await checkStatus();
-      toast.success('License deactivated successfully');
-    } catch (error: unknown) {
-      const message = getErrorMessage(error, 'Failed to deactivate license');
-      console.error('Failed to deactivate license:', error);
-      toast.error(message);
-    }
+    // No-op - app is free
+    return;
   };
 
   const openPurchasePage = async () => {
-    try {
-      await invoke('open_purchase_page');
-    } catch (error) {
-      console.error('Failed to open purchase page:', error);
-      // Fallback to window.open
-      window.open('https://voicetypr.com/#pricing', '_blank');
-    }
+    // No-op - app is free
+    return;
   };
-
-  // Check license status on mount
-  useEffect(() => {
-    console.log(`[${new Date().toISOString()}] Frontend: LicenseProvider mounted, checking status...`);
-    checkStatus();
-  }, []);
 
   const value: LicenseContextValue = {
     status,
